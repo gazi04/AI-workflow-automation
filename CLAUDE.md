@@ -30,7 +30,7 @@ docker compose up -d                                      # start all services
 docker compose exec backend uv run alembic upgrade head   # migrate in Docker
 ```
 
-Docker services: PostgreSQL (5432), PgAdmin (8888), Prefect server (4200), Prefect worker, backend (8000), frontend (5173).
+Docker services: PostgreSQL (host port 5433), PgAdmin (8888, opt-in via `--profile tools`), Prefect server (4200), Prefect worker, backend (8000), frontend (5173).
 
 A running Prefect worker (`my-process-pool`) is required for workflow execution. Outside Docker, start it with:
 ```bash
@@ -67,6 +67,8 @@ A `WorkflowSchema` (Pydantic) contains an `execution_config: WorkflowExecutionCo
 5. Each action node calls a `@task`-decorated function in `orchestration/tasks/gmail_tasks.py`
 6. Node output stored in `run_context["node_outputs"][node_id]` for downstream variable resolution
 
+The deployment's `workflow_data` parameter must be a full `WorkflowSchema`, not a bare `execution_config`. Always build it with `DeploymentService.build_workflow_data`.
+
 ### Variable resolution
 Action node configs support `{{node_id.property}}` interpolation via `utils/resolve_variables.py`. The context object passed is `run_context` which has keys `trigger`, `node_outputs`, and each trigger node ID mapped to the trigger payload.
 
@@ -79,6 +81,8 @@ Node types use `model_config = ConfigDict(json_schema_extra={...})` to declare U
 Condition nodes (`if_condition`) evaluate rules and route via `sourceHandle`. Edges from condition nodes must have `sourceHandle: "true_path"` or `"false_path"`. The master flow uses this to select which outgoing edge to follow.
 
 ### AI integration
+**Paused (2026-12-30):** the LLM is no longer available. The plan is to lock all AI features behind `AI_ENABLED`; see `docs/plans/ai_feature_lock.md`. Not implemented yet.
+
 `AiService` uses **Azure AI Inference** (not Anthropic). `generate_workflow()` sends the full `WorkflowSchema.model_json_schema()` as context to the LLM and validates the response back into a `WorkflowSchema`. `ask_ai()` is used for the smart draft feature.
 
 ### Authentication

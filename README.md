@@ -10,13 +10,26 @@ The architecture follows a layered approach:
 - **AI Layer**: Converts user requests into machine-readable templates
 - **Orchestration Layer**: Executes the automation based on the generated templates using available action code
 
+## Project Status
+
+Under active development, not production ready. Live updates in the browser do not work yet, and some
+Gmail errors can cause missed emails.
+
+**AI features are paused:** the LLM they used is no longer available, so natural language creation and
+smart drafts do not work. Build workflows in the visual editor instead. Text-to-workflow is still the
+goal; see the [plan](docs/plans/ai_feature_lock.md).
+
+See the
+[project status](docs/project_status.md), [open work](docs/whats_left.md) and
+[all documentation](docs/README.md).
+
 ## Technologies & Framework
 
 ### Backend
 - **FastAPI** - REST API framework
 - **Prefect** - Workflow orchestration and task scheduling
 - **PostgreSQL** - Primary database
-- **Azure AI Inference** - AI/LLM integration for natural language processing
+- **Azure AI Inference** - AI/LLM integration for natural language processing (paused)
 - **Google API Python Client** - Gmail integration
 
 ### Frontend
@@ -32,12 +45,12 @@ The architecture follows a layered approach:
 ## Features
 
 - **Visual Workflow Editor** - Drag-and-drop interface for building automation workflows using a node-based DAG editor
-- **Natural Language Interface** - Describe workflows in plain English; AI converts them to executable templates
+- **Natural Language Interface** (paused) - Describe workflows in plain English; AI converts them to executable templates
 - **Gmail Integration** - Automate email workflows including:
   - Creating and sending emails
   - Managing labels
   - Creating drafts
-  - Smart draft composition
+  - Smart draft composition (paused)
 - **Real-time Monitoring** - WebSocket-based execution history and live workflow status updates
 - **Authentication** - Secure user authentication with JWT tokens and OAuth integration
 - **Conditional Logic** - Support for branching and condition-based workflow paths
@@ -48,7 +61,7 @@ The architecture follows a layered approach:
 ### Prerequisites
 - Docker & Docker Compose
 - Python 3.13+
-- Node.js 20+
+- Node.js 20.19+ or 22.12+
 
 ### 1. Clone and Configure
 
@@ -80,12 +93,14 @@ docker compose up -d
 ```
 
 This starts:
-- PostgreSQL database (port 5432)
-- PgAdmin database UI (port 8888)
+- PostgreSQL database (host port 5433)
 - Prefect server (port 4200)
 - Prefect worker
 - Backend API (port 8000)
 - Frontend (port 5173)
+- Dozzle log viewer (port 8081)
+
+PgAdmin (port 8888) is optional: `docker compose --profile tools up -d pgadmin`
 
 ### 5. Run Migrations
 
@@ -143,7 +158,7 @@ Open `http://localhost:5173` in your browser.
 - Connect nodes to define the workflow flow
 - Configure each node's parameters
 
-### 3. AI-Assisted Creation
+### 3. AI-Assisted Creation (paused)
 
 - Click the **AI Chat** button in the editor
 - Describe your desired workflow in natural language
@@ -161,5 +176,6 @@ Open `http://localhost:5173` in your browser.
 
 Workflows can be triggered via webhook:
 ```
-POST /api/webhook/{workflow_id}
+POST /api/webhooks/trigger/{workflow_id}
+X-Webhook-Secret: <secret shown in the webhook node's panel>
 ```
