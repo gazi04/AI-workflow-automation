@@ -327,15 +327,13 @@ async def update_workflow_config(
                 detail="Workflow not found.",
             )
 
-        workflow_config_dict = request.workflow_schema.execution_config.model_dump(
-            by_alias=True, exclude_none=True
-        )
         await WorkflowService.update_config(
             db, request.deployment_id, request.workflow_schema
         )
 
         result = await DeploymentService.update_workflow_config(
-            deployment_id=request.deployment_id, new_params=workflow_config_dict
+            deployment_id=request.deployment_id,
+            new_params=DeploymentService.build_workflow_data(request.workflow_schema),
         )
 
         await db.commit()  # we commit the config update here because of sequential dependencies between service and manager

@@ -27,6 +27,16 @@ logger = setup_logger("Deployment Service")
 
 class DeploymentService:
     @staticmethod
+    def build_workflow_data(schema: WorkflowSchema) -> Dict[str, Any]:
+        """Serialize a workflow into the `workflow_data` flow parameter.
+
+        The master flow validates this as a full WorkflowSchema, so create and
+        update must both send this shape, not a bare execution_config.
+        ui_metadata is canvas-only state the worker never needs.
+        """
+        return schema.model_dump(mode="json", by_alias=True, exclude={"ui_metadata"})
+
+    @staticmethod
     async def user_owns_run(run_id: UUID, user_id: UUID) -> bool:
         """
         Confirm a Prefect flow run belongs to the given user by checking the
@@ -85,7 +95,7 @@ class DeploymentService:
 
         safe_name = schema.name.replace(" ", "-").lower()
         deployment_name = f"user-{user_id}-{safe_name}"
-        workflow_data = workflow.model_dump()
+        workflow_data = DeploymentService.build_workflow_data(schema)
 
         flow_from_source = await execute_automation_flow.from_source(  # type: ignore[misc]  # pyright: ignore[reportGeneralTypeIssues]
             source=".",
