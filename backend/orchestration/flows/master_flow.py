@@ -338,7 +338,12 @@ def execute_automation_flow(
                 store_output(current_node_id, result)
                 emit("node_completed", current_node_id, node_type="action")
 
-                outgoing_edges = adjacency_list.get(current_node_id, [])
+                # error_path edges are for failures only; see record_failure.
+                outgoing_edges = [
+                    edge
+                    for edge in adjacency_list.get(current_node_id, [])
+                    if edge.sourceHandle != ERROR_HANDLE
+                ]
                 if not outgoing_edges:
                     logger.info(
                         f"🏁 Path stopped at node '{current_node_id}'. No further outgoing edges found."
