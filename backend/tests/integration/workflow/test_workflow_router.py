@@ -744,3 +744,50 @@ async def test_export_import_round_trip_preserves_error_path(client, auth_header
         )
 
     assert imported.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Sender filter is stored and returned under the key the editor uses ("from")
+# ---------------------------------------------------------------------------
+
+
+async def test_sender_filter_is_returned_as_from(client, auth_headers):
+    payload = copy.deepcopy(VALID_WORKFLOW)
+    nodes = payload["execution_config"]["nodes"]
+    trigger_id = payload["execution_config"]["start_node_ids"][0]
+    nodes[trigger_id]["config"] = {
+        "type": "email_received",
+        "config": {"from": "boss@example.com"},
+    }
+
+    def sender_config(body: dict) -> dict:
+        return body["config"]["nodes"][trigger_id]["config"]["config"]
+
+    with patch(
+        "workflow.routes.workflow_router.DeploymentService.create_deployment_for_workflow",
+        new=AsyncMock(return_value=uuid4()),
+    ):
+        created = await client.post(
+            "/api/workflow/create", json=payload, headers=auth_headers
+        )
+    assert created.status_code == 200
+    workflow_id = created.json()["id"]
+
+    nodes[trigger_id]["config"]["config"]["from"] = "ceo@example.com"
+    with patch(
+        "workflow.routes.workflow_router.DeploymentService.update_workflow_config",
+        new=AsyncMock(return_value={}),
+    ):
+        updated = await client.patch(
+            "/api/workflow/update-config",
+            json={"deployment_id": workflow_id, "schema": payload},
+            headers=auth_headers,
+        )
+    assert updated.status_code == 200
+
+    fetched = await client.get(
+        f"/api/workflow/get_workflow/{workflow_id}", headers=auth_headers
+    )
+    assert sender_config(created.json())["from"] == "boss@example.com"
+    assert sender_config(fetched.json())["from"] == "ceo@example.com"
+    assert "from_email" not in sender_config(fetched.json())

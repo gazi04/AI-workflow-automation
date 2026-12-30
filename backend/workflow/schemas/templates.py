@@ -6,9 +6,8 @@ per-user state. Keeping them as raw dicts that are validated into
 ``WorkflowSchema`` at import time means a malformed seed fails at boot (and in
 every test run) instead of in a user's browser.
 
-The raw-dict form is required, not stylistic: ``EmailReceivedConfig.from_email``
-declares ``alias="from"`` without ``populate_by_name``, so the payload key has
-to literally be ``"from"``.
+Use ``"from"`` for the sender filter: it is the alias of
+``EmailReceivedConfig.from_email`` and the key the API and editor use.
 
 Only node types that ``orchestration/flows/master_flow.py`` can actually execute
 may appear here — a seed built on a ``coming_soon`` type would deploy and then

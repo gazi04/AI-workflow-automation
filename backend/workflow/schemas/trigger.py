@@ -1,5 +1,5 @@
-from pydantic import BaseModel, ConfigDict, Field, EmailStr
-from typing import Literal, Optional, Union, Annotated
+from pydantic import BaseModel, ConfigDict, Field, EmailStr, field_validator
+from typing import Any, Literal, Optional, Union, Annotated
 
 
 class ManualConfig(BaseModel):
@@ -7,8 +7,18 @@ class ManualConfig(BaseModel):
 
 
 class EmailReceivedConfig(BaseModel):
+    # Older rows were stored under the field name ("from_email"); without this the
+    # reload only accepts the "from" alias and silently drops the sender filter.
+    model_config = ConfigDict(populate_by_name=True)
+
     from_email: Optional[EmailStr] = Field(None, alias="from")
     subject_contains: Optional[str] = None
+
+    # The editor submits an untouched or cleared input as "", meaning "any sender".
+    @field_validator("from_email", mode="before")
+    @classmethod
+    def _blank_sender_is_no_filter(cls, v: Any) -> Any:
+        return None if isinstance(v, str) and not v.strip() else v
 
 
 class NewSheetRowConfig(BaseModel):

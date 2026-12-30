@@ -40,7 +40,7 @@ class WorkflowService:
             name=schema.name,
             description=schema.description,
             is_active=is_active,
-            config=schema.execution_config.model_dump(),
+            config=schema.execution_config.model_dump(by_alias=True),
             ui_metadata=schema.ui_metadata.model_dump() if schema.ui_metadata else {},
             version=1,
             webhook_secret=webhook_secret,
@@ -75,7 +75,7 @@ class WorkflowService:
             ui_metadata = (
                 schema.ui_metadata.model_dump() if schema.ui_metadata else None
             )
-            workflow.config = schema.execution_config.model_dump()
+            workflow.config = schema.execution_config.model_dump(by_alias=True)
 
             if ui_metadata is not None:
                 workflow.ui_metadata = ui_metadata
