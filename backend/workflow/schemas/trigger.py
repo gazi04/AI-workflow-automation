@@ -71,7 +71,7 @@ class NewSheetRowTrigger(BaseModel):
             "outputs": ["spreadsheet_id", "row_data"],
             # No poller fires this trigger, so a workflow built on it deploys
             # and then never runs. Gated out of the catalog until the Sheets
-            # executor exists — see docs/features/sheets_trigger_gating.md.
+            # executor exists — see docs/plans/sheets_trigger.md.
             "status": "coming_soon",
         }
     )
