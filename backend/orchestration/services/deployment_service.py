@@ -1,5 +1,5 @@
 from typing import Any, Dict, List, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 from prefect import get_client
 from prefect.exceptions import ObjectNotFound
 from prefect.client.schemas.filters import (
@@ -94,7 +94,9 @@ class DeploymentService:
                     schedule = Cron(cron_expression, timezone="UTC")
 
         safe_name = schema.name.replace(" ", "-").lower()
-        deployment_name = f"user-{user_id}-{safe_name}"
+        # Prefect upserts by deployment name, so two workflows sharing a name would
+        # share one deployment (and a failed create would delete the original's).
+        deployment_name = f"user-{user_id}-{safe_name}-{uuid4()}"
         workflow_data = DeploymentService.build_workflow_data(schema)
 
         flow_from_source = await execute_automation_flow.from_source(  # type: ignore[misc]  # pyright: ignore[reportGeneralTypeIssues]
