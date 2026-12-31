@@ -10,7 +10,6 @@ from sqlalchemy import delete
 from core.database import db_session
 from core.setup_logging import setup_logger
 from auth.models.oauth_state import OAuthState
-from auth.models.auth_code import AuthCode
 from auth.models.refresh_token import RefreshToken
 
 
@@ -18,7 +17,7 @@ from auth.models.refresh_token import RefreshToken
 async def cleanup_expired_auth():
     """Delete expired auth rows so the tables don't grow without bound.
 
-    `oauth_states` and `auth_codes` are deleted on use but linger when a flow is
+    `oauth_states` rows are deleted on use but linger when a flow is
     abandoned; `refresh_tokens` are only marked revoked/expired, never removed.
     Every row here carries `expires_at`, and each is dead once past it (a revoked
     refresh token is unusable regardless), so `expires_at < now` is a safe purge.
@@ -34,7 +33,7 @@ async def cleanup_expired_auth():
     now = datetime.now(timezone.utc)
 
     async with db_session() as db:
-        for model in (OAuthState, AuthCode, RefreshToken):
+        for model in (OAuthState, RefreshToken):
             try:
                 stmt = (
                     delete(model)

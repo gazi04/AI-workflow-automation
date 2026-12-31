@@ -8,7 +8,7 @@
 	let { children } = $props();
 
 	onMount(() => {
-		const publicRoutes = ['/login', '/auth/success'];
+		const publicRoutes = ['/login'];
 
 		const isPublicRoute = publicRoutes.some((route) => page.url.pathname.startsWith(route));
 		// Auth tokens are HttpOnly cookies; use the readable csrf_token cookie as a

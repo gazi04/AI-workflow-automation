@@ -10,7 +10,7 @@ from fastapi import (
     Depends,
     HTTPException,
     Request,
-    status,
+    Response,
 )
 from fastapi.responses import JSONResponse, RedirectResponse
 from google_auth_oauthlib.flow import Flow
@@ -27,7 +27,6 @@ from auth.services import (
     AuthService,
     TokenService,
     OAuthStateService,
-    AuthCodeService,
 )
 from auth.utils import decode_access_token
 from core.config_loader import settings
@@ -35,8 +34,11 @@ from core.rate_limit import limiter
 from core.cookies import (
     REFRESH_COOKIE,
     clear_auth_cookies,
+    clear_oauth_state_cookie,
     generate_csrf_token,
+    oauth_state_matches,
     set_auth_cookies,
+    set_oauth_state_cookie,
 )
 from core.crypto import encrypt_token
 from core.database import get_db
@@ -52,31 +54,6 @@ logger = setup_logger("Auth Router")
 @auth_router.get("/protected")
 async def protected_route(user: User = Depends(get_current_user)):
     return {"message": f"Hello {user.email}"}
-
-
-@auth_router.get("/exchange")
-@limiter.limit("20/minute")
-async def exchange_code(
-    request: Request, code: str, db: AsyncSession = Depends(get_db)
-):
-    """Exchange a short-lived one-time code for auth cookies.
-
-    Tokens are set as HttpOnly cookies (plus a readable CSRF cookie) instead of
-    being returned in the body, so client-side JS never holds them.
-    """
-    access_token, refresh_token = await AuthCodeService.consume(db, code)
-    if access_token is None or refresh_token is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired code.",
-        )
-
-    payload = decode_access_token(access_token)
-    response = JSONResponse(
-        content={"user": {"id": payload.get("sub"), "email": payload.get("email")}}
-    )
-    set_auth_cookies(response, access_token, refresh_token, generate_csrf_token())
-    return response
 
 
 @auth_router.post("/refresh")
@@ -156,13 +133,14 @@ def get_google_flow(code_verifier: str | None = None):
 
 
 @auth_router.get("/connect/google")
-async def connect_google(request: Request, db: AsyncSession = Depends(get_db)):
+async def connect_google(response: Response, db: AsyncSession = Depends(get_db)):
     flow = get_google_flow()
     auth_url, state = flow.authorization_url(
         access_type="offline", include_granted_scopes="true", prompt="consent"
     )
 
     await OAuthStateService.create(db, state, code_verifier=flow.code_verifier)
+    set_oauth_state_cookie(response, "google", state)
 
     return {"auth_url": auth_url}
 
@@ -198,14 +176,21 @@ async def _verify_google_id_token(credentials: Credentials) -> dict:
 
 @auth_router.get("/callback/google")
 async def callback_google(
+    request: Request,
     code: str,
     state: str,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ) -> RedirectResponse:
     fail = RedirectResponse(url=f"{settings.frontend_url}/login?error=auth_failed")
+    clear_oauth_state_cookie(fail, "google")
 
     try:
+        if not oauth_state_matches(request, "google", state):
+            raise HTTPException(
+                status_code=400, detail="Login was not started in this browser"
+            )
+
         oauth_state = await OAuthStateService.consume(db, state)
         if not oauth_state:
             raise HTTPException(
@@ -254,12 +239,15 @@ async def callback_google(
                 watch_response["historyId"],
             )
 
-        exchange_code = await AuthCodeService.create(
-            db, tokens["access_token"], tokens["refresh_token"]
+        response = RedirectResponse(url=f"{settings.frontend_url}/dashboard")
+        set_auth_cookies(
+            response,
+            tokens["access_token"],
+            tokens["refresh_token"],
+            generate_csrf_token(),
         )
-        return RedirectResponse(
-            url=f"{settings.frontend_url}/auth/success?code={exchange_code}"
-        )
+        clear_oauth_state_cookie(response, "google")
+        return response
 
     except HTTPException as e:
         logger.warning(f"Google OAuth callback rejected: {e.detail}")
@@ -276,6 +264,7 @@ async def callback_google(
 # ==================================================
 @auth_router.get("/connect/slack")
 async def connect_slack(
+    response: Response,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -286,6 +275,7 @@ async def connect_slack(
 
     state = secrets.token_urlsafe(32)
     await OAuthStateService.create(db, state, user_id=user.id, provider="slack")
+    set_oauth_state_cookie(response, "slack", state)
 
     query = urlencode(
         {
@@ -316,6 +306,7 @@ async def _exchange_slack_code(code: str) -> dict:
 
 @auth_router.get("/callback/slack")
 async def callback_slack(
+    request: Request,
     code: str,
     state: str,
     db: AsyncSession = Depends(get_db),
@@ -323,8 +314,14 @@ async def callback_slack(
     fail = RedirectResponse(
         url=f"{settings.frontend_url}/dashboard/integrations?error=slack_failed"
     )
+    clear_oauth_state_cookie(fail, "slack")
 
     try:
+        if not oauth_state_matches(request, "slack", state):
+            raise HTTPException(
+                status_code=400, detail="Connection was not started in this browser"
+            )
+
         oauth_state = await OAuthStateService.consume(db, state)
         # Read identity off the row immediately — the record is deleted on
         # consume; matches how callback_google reads code_verifier.
@@ -373,7 +370,11 @@ async def callback_slack(
 
         await db.commit()
 
-        return RedirectResponse(url=f"{settings.frontend_url}/dashboard/integrations")
+        response = RedirectResponse(
+            url=f"{settings.frontend_url}/dashboard/integrations"
+        )
+        clear_oauth_state_cookie(response, "slack")
+        return response
 
     except HTTPException as e:
         logger.warning(f"Slack OAuth callback rejected: {e.detail}")

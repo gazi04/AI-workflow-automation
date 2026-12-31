@@ -9,7 +9,7 @@ async def fake_db_session(session):
     yield session
 
 
-async def test_purges_all_three_auth_tables():
+async def test_purges_every_auth_table():
     session = AsyncMock()
     # Each model's filtered delete returns a rowcount.
     mock_result = MagicMock(rowcount=3)
@@ -21,19 +21,18 @@ async def test_purges_all_three_auth_tables():
     ):
         await cleanup_expired_auth.fn()
 
-    # One filtered delete + commit per table (OAuthState, AuthCode, RefreshToken).
-    assert session.execute.call_count == 3
-    assert session.commit.call_count == 3
+    # One filtered delete + commit per table (OAuthState, RefreshToken).
+    assert session.execute.call_count == 2
+    assert session.commit.call_count == 2
     session.rollback.assert_not_called()
 
 
 async def test_one_table_failure_does_not_abort_the_rest():
     session = AsyncMock()
-    # First table's delete raises; the remaining two must still run.
+    # First table's delete raises; the other must still run.
     session.execute = AsyncMock(
         side_effect=[
             RuntimeError("boom"),
-            MagicMock(rowcount=5),
             MagicMock(rowcount=7),
         ]
     )
@@ -44,7 +43,7 @@ async def test_one_table_failure_does_not_abort_the_rest():
     ):
         await cleanup_expired_auth.fn()
 
-    # All three tables attempted; the failing one rolled back, the others committed.
-    assert session.execute.call_count == 3
+    # Both tables attempted; the failing one rolled back, the other committed.
+    assert session.execute.call_count == 2
     session.rollback.assert_called_once()
-    assert session.commit.call_count == 2
+    assert session.commit.call_count == 1

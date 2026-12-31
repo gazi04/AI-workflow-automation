@@ -12,7 +12,7 @@ from auth.models.oauth_state import OAuthState
 from auth.routes.auth_router import SLACK_AUTHORIZE_URL
 from auth.utils import create_access_token
 from core.config_loader import settings
-from core.cookies import ACCESS_COOKIE, REFRESH_COOKIE
+from core.cookies import ACCESS_COOKIE, CSRF_COOKIE, REFRESH_COOKIE
 from core.crypto import decrypt_token
 from user.models.user import User
 
@@ -282,6 +282,8 @@ async def test_callback_slack_rejects_non_slack_state(
     )
     db_session.add(google_state)
     await db_session.flush()
+    # Get past the browser check, so the provider check is what rejects it.
+    client.cookies.set("oauth_state_slack", google_state.state)
 
     with patch("auth.routes.auth_router._exchange_slack_code") as exchange:
         response = await client.get(
@@ -382,9 +384,7 @@ async def test_callback_google_happy_path_new_user_creates_user_and_account(
         )
 
     assert response.status_code in (302, 307)
-    assert response.headers["location"].startswith(
-        f"{settings.frontend_url}/auth/success?code="
-    )
+    assert response.headers["location"] == f"{settings.frontend_url}/dashboard"
 
     user = (
         await db_session.execute(
@@ -463,9 +463,7 @@ async def test_callback_google_happy_path_existing_user_updates_account(
         )
 
     assert response.status_code in (302, 307)
-    assert response.headers["location"].startswith(
-        f"{settings.frontend_url}/auth/success?code="
-    )
+    assert response.headers["location"] == f"{settings.frontend_url}/dashboard"
 
     await db_session.refresh(test_connected_account)
     assert decrypt_token(test_connected_account.access_token) == "access-tok"
@@ -569,9 +567,7 @@ async def test_callback_google_watch_mailbox_failure_does_not_block_login(
         )
 
     assert response.status_code in (302, 307)
-    assert response.headers["location"].startswith(
-        f"{settings.frontend_url}/auth/success?code="
-    )
+    assert response.headers["location"] == f"{settings.frontend_url}/dashboard"
 
     user = (
         await db_session.execute(
@@ -638,3 +634,86 @@ async def test_callback_google_unexpected_exception_logs_error(
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(errors) == 1
     assert errors[0].exc_info is not None
+
+
+# ---------------------------------------------------------------------------
+# #32 — a login or connection must finish in the browser that started it
+# ---------------------------------------------------------------------------
+
+
+async def _start_connect(client, provider: str, headers: dict) -> str:
+    response = await client.get(f"/api/auth/connect/{provider}", headers=headers)
+    return parse_qs(urlparse(response.json()["auth_url"]).query)["state"][0]
+
+
+@pytest.mark.parametrize("provider", ["google", "slack"])
+@pytest.mark.parametrize("cookie", [None, "state-of-another-flow"])
+async def test_callback_in_another_browser_is_rejected(
+    client, db_session, auth_headers, slack_configured, provider, cookie
+):
+    state = await _start_connect(client, provider, auth_headers)
+    client.cookies.clear()
+    if cookie:
+        client.cookies.set(f"oauth_state_{provider}", cookie)
+
+    with patch(f"auth.routes.auth_router._exchange_{provider}_code") as exchange:
+        response = await client.get(
+            f"/api/auth/callback/{provider}?code=abc&state={state}"
+        )
+
+    assert "error=" in response.headers["location"]
+    assert ACCESS_COOKIE not in response.cookies
+    exchange.assert_not_called()
+    # The real browser can still finish: its state was not used up.
+    row = await db_session.execute(select(OAuthState).where(OAuthState.state == state))
+    assert row.scalar_one_or_none() is not None
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"), [("lax", "lax"), ("strict", "lax"), ("none", "none")]
+)
+async def test_state_cookie_attributes(client, monkeypatch, setting, expected):
+    monkeypatch.setattr(settings, "cookie_samesite", setting)
+
+    response = await client.get("/api/auth/connect/google")
+
+    cookie = response.headers["set-cookie"].lower()
+    assert cookie.startswith("oauth_state_google=")
+    assert "httponly" in cookie
+    assert "path=/api/auth/callback" in cookie
+    assert "max-age=600" in cookie
+    # A strict cookie would not be sent when the provider redirects back.
+    assert f"samesite={expected}" in cookie
+
+
+async def test_google_callback_logs_in_with_cookies(client, db_session, test_user):
+    state = await _start_google_connect(client)
+
+    with (
+        patch(
+            "auth.routes.auth_router._exchange_google_code",
+            return_value=_fake_google_credentials(),
+        ),
+        patch(
+            "auth.routes.auth_router._verify_google_id_token",
+            return_value=_google_claims(email=test_user.email),
+        ),
+        patch(
+            "auth.routes.auth_router.GmailService.watch_mailbox_for_updates",
+            return_value=None,
+        ),
+    ):
+        response = await client.get(
+            f"/api/auth/callback/google?code=abc123&state={state}"
+        )
+
+    # Nothing in the URL that another browser could use.
+    assert response.headers["location"] == f"{settings.frontend_url}/dashboard"
+    for name in (ACCESS_COOKIE, REFRESH_COOKIE, CSRF_COOKIE):
+        assert response.cookies[name]
+    assert "oauth_state_google" not in client.cookies
+    assert (await client.get("/api/auth/me")).json()["email"] == test_user.email
+
+
+async def test_one_time_code_endpoint_is_gone(client):
+    assert (await client.get("/api/auth/exchange?code=x")).status_code == 404
