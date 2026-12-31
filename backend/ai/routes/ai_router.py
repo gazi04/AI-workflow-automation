@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ai.schemas.ai_response import AIResponse
@@ -25,8 +27,11 @@ async def interpret_command(
     and returns a structured workflow definition or an error.
     """
     try:
-        workflow_definition = AiService.generate_workflow(
-            user_request.text, user_request.current_workflow
+        # The Azure client is synchronous; keep it off the event loop.
+        workflow_definition = await asyncio.to_thread(
+            AiService.generate_workflow,
+            user_request.text,
+            user_request.current_workflow,
         )
         return AIResponse(success=True, data=workflow_definition)
     except ValueError as e:
