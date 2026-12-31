@@ -338,7 +338,7 @@ async def update_workflow_config(
 
         result = await DeploymentService.update_workflow_config(
             deployment_id=request.deployment_id,
-            new_params=DeploymentService.build_workflow_data(request.workflow_schema),
+            schema=request.workflow_schema,
         )
 
         await db.commit()  # we commit the config update here because of sequential dependencies between service and manager

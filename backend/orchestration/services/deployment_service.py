@@ -12,7 +12,11 @@ from prefect.client.schemas.filters import (
 from prefect.client.schemas.objects import Log
 from prefect.client.schemas.sorting import FlowRunSort, LogSort
 from prefect.deployments import run_deployment
-from prefect.client.schemas.actions import DeploymentUpdate
+from prefect.client.schemas.actions import (
+    DeploymentScheduleUpdate,
+    DeploymentUpdate,
+)
+from prefect.client.schemas.schedules import CronSchedule
 from prefect.schedules import Cron
 from core.setup_logging import setup_logger
 from orchestration.flows.master_flow import execute_automation_flow
@@ -23,6 +27,8 @@ from workflow.schemas import (
 from workflow.schemas import WorkflowSchema
 
 logger = setup_logger("Deployment Service")
+
+_SCHEDULE_TIMEZONE = "UTC"
 
 
 class DeploymentService:
@@ -35,6 +41,20 @@ class DeploymentService:
         ui_metadata is canvas-only state the worker never needs.
         """
         return schema.model_dump(mode="json", by_alias=True, exclude={"ui_metadata"})
+
+    @staticmethod
+    def _get_cron(schema: WorkflowSchema) -> Optional[str]:
+        """Cron expression of the workflow's schedule trigger, if it has one.
+
+        A deployment gets a single schedule: with several schedule nodes, the
+        first one wins.
+        """
+        config = schema.execution_config
+        for node_id in config.start_node_ids:
+            node = config.nodes.get(node_id)
+            if node and node.type == "trigger" and node.config.type == "schedule":
+                return node.config.config.cron
+        return None
 
     @staticmethod
     async def user_owns_run(run_id: UUID, user_id: UUID) -> bool:
@@ -75,23 +95,8 @@ class DeploymentService:
         Dynamically registers a deployment with Prefect.
         Supports multiple triggers (DAG architecture).
         """
-        schedule = None
-        workflow = schema.execution_config
-
-        for node_id in workflow.start_node_ids:
-            node = workflow.nodes.get(node_id)
-            if not node or node.type != "trigger":
-                continue
-
-            trigger = node.config
-
-            if trigger.type == "schedule":
-                cron_expression = trigger.config.cron
-
-                if cron_expression and schedule is None:
-                    # Note: Prefect deploy() param 'schedule' takes a single schedule.
-                    # If a user adds multiple schedule nodes, we use the first one here.
-                    schedule = Cron(cron_expression, timezone="UTC")
+        cron = DeploymentService._get_cron(schema)
+        schedule = Cron(cron, timezone=_SCHEDULE_TIMEZONE) if cron else None
 
         safe_name = schema.name.replace(" ", "-").lower()
         # Prefect upserts by deployment name, so two workflows sharing a name would
@@ -131,13 +136,29 @@ class DeploymentService:
             return {"status": "success", "is_active": active}
 
     @staticmethod
-    async def update_workflow_config(deployment_id: UUID, new_params: Dict) -> Dict:
+    async def update_workflow_config(
+        deployment_id: UUID, schema: WorkflowSchema
+    ) -> Dict:
         """
-        Updates the parameters of a specific Prefect deployment.
+        Updates the parameters and the schedule of a specific Prefect deployment.
         This method is now 'leak-proof': it identifies the core parameters (user_id)
         and updates the 'workflow_data' while purging any legacy flattened keys
         that would cause a SignatureMismatchError.
         """
+        cron = DeploymentService._get_cron(schema)
+        # Prefect replaces the deployment's schedules with this list and drops the
+        # future runs it had already created, so an empty list stops a workflow
+        # that no longer has a schedule trigger. A paused deployment stays paused.
+        schedules = (
+            [
+                DeploymentScheduleUpdate(
+                    schedule=CronSchedule(cron=cron, timezone=_SCHEDULE_TIMEZONE)
+                )
+            ]
+            if cron
+            else []
+        )
+
         async with get_client() as client:
             deployment = await client.read_deployment(deployment_id)
             current_params = deployment.parameters or {}
@@ -145,7 +166,7 @@ class DeploymentService:
             # Construct a clean, nested parameter set
             updated_params = {
                 "user_id": current_params.get("user_id"),
-                "workflow_data": new_params,
+                "workflow_data": DeploymentService.build_workflow_data(schema),
                 # trigger_context is usually transient, but we preserve it if present
                 "trigger_context": current_params.get("trigger_context"),
             }
@@ -155,7 +176,9 @@ class DeploymentService:
 
             await client.update_deployment(
                 deployment_id=deployment_id,
-                deployment=DeploymentUpdate(parameters=updated_params),
+                deployment=DeploymentUpdate(
+                    parameters=updated_params, schedules=schedules
+                ),
             )
             return {"status": "updated", "parameters": updated_params}
 

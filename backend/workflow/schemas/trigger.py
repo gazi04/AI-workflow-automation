@@ -1,3 +1,4 @@
+from prefect.schedules import Cron
 from pydantic import BaseModel, ConfigDict, Field, EmailStr, field_validator
 from typing import Any, Literal, Optional, Union, Annotated
 
@@ -28,6 +29,12 @@ class NewSheetRowConfig(BaseModel):
 class ScheduleConfig(BaseModel):
     cron: str = Field(..., json_schema_extra={"widget": "cron", "example": "0 9 * * *"})
     description: str = "Runs on a schedule"
+
+    @field_validator("cron")
+    @classmethod
+    def validate_cron(cls, v: str) -> str:
+        # Prefect's own check, so whatever passes here can also be deployed.
+        return Cron(v).cron or v
 
 
 class WebhookConfig(BaseModel):
