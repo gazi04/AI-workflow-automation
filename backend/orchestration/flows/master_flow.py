@@ -21,6 +21,7 @@ from orchestration.tasks import (
 )
 from utils.build_adjacency_list import build_adjacency_list
 from utils.evaluate_condition import evaluate_condition
+from utils.join_tracker import JoinTracker
 from utils.resolve_variables import resolve_variables
 from workflow.schemas import WorkflowSchema
 from workflow.schemas.action import (
@@ -48,6 +49,8 @@ def execute_automation_flow(
 ):
     """
     Executes a DAG-based workflow using a Breadth-First Search (BFS) queue.
+    A node is queued only once every branch leading to it has finished or been
+    skipped (see JoinTracker).
     """
     started_at = time.monotonic()
     logger = setup_logger("Master flow")
@@ -93,9 +96,6 @@ def execute_automation_flow(
         return
 
     queue = deque([matched_trigger_node_id])
-    visited = (
-        set()
-    )  # To prevent infinite loops if the user accidentally created a cycle
 
     run_context = {"trigger": trigger_payload or {}, "node_outputs": {}}
 
@@ -104,6 +104,7 @@ def execute_automation_flow(
 
     email_dependent_actions = {"reply_email", "label_email", "smart_draft"}
     adjacency_list = build_adjacency_list(workflow.edges)
+    joins = JoinTracker(matched_trigger_node_id, adjacency_list)
 
     # node_id → error string. Any entry here marks the whole run as Failed at the end.
     failed_nodes: Dict[str, str] = {}
@@ -159,11 +160,10 @@ def execute_automation_flow(
         """
         store_output(node_id, {"error": error})
 
-        handler_targets = _error_path_targets(node_id, adjacency_list)
-        for target in handler_targets:
-            queue.append(target)
+        has_handler = _has_handle(node_id, adjacency_list, ERROR_HANDLE)
+        queue.extend(joins.settle(node_id, lambda e: e.sourceHandle == ERROR_HANDLE))
 
-        if handler_targets:
+        if has_handler:
             handled_nodes[node_id] = error
         else:
             # No handler: prune this node's normal downstream children and let
@@ -175,7 +175,7 @@ def execute_automation_flow(
             node_id,
             node_type=node_type,
             error=error,
-            handled=bool(handler_targets),
+            handled=has_handler,
         )
 
     while queue:
@@ -189,12 +189,11 @@ def execute_automation_flow(
         for _ in range(level_size):
             current_node_id = queue.popleft()
 
-            if current_node_id in visited:
-                continue
-            visited.add(current_node_id)
-
             node = workflow.nodes.get(current_node_id)
             if not node:
+                # An edge to a node that doesn't exist: skip it, but settle its
+                # edges so a join further down isn't left waiting.
+                queue.extend(joins.settle(current_node_id, lambda _edge: False))
                 continue
 
             if node.type == "condition":
@@ -214,20 +213,18 @@ def execute_automation_flow(
                     # queued the error handler if the user connected one.
                     continue
 
-                outgoing_edges = adjacency_list.get(current_node_id, [])
                 expected_handle = "true_path" if condition_result else "false_path"
-                path_continued = False
-
-                for edge in outgoing_edges:
-                    if edge.sourceHandle == expected_handle:
-                        queue.append(edge.target)
-                        path_continued = True
-
-                if not path_continued:
+                if not _has_handle(current_node_id, adjacency_list, expected_handle):
                     logger.info(
                         f"🚦 Path stopped at condition node '{current_node_id}'. "
                         f"Evaluated to '{expected_handle}', but no edges are connected to this path."
                     )
+                queue.extend(
+                    joins.settle(
+                        current_node_id,
+                        lambda e, handle=expected_handle: e.sourceHandle == handle,  # type: ignore[misc]
+                    )
+                )
                 continue
 
             elif node.type == "action":
@@ -320,13 +317,11 @@ def execute_automation_flow(
             else:
                 # Trigger nodes (and any other non-condition/action type) pass
                 # straight through to their outgoing edges.
-                outgoing_edges = adjacency_list.get(current_node_id, [])
-                if not outgoing_edges:
+                if not adjacency_list.get(current_node_id):
                     logger.info(
                         f"🏁 Path stopped at node '{current_node_id}'. No further outgoing edges found."
                     )
-                for edge in outgoing_edges:
-                    queue.append(edge.target)
+                queue.extend(joins.settle(current_node_id, lambda _edge: True))
 
         # Resolve this level's action tasks. Every one was already submitted
         # above, so Prefect's ThreadPoolTaskRunner (the flow's default) runs
@@ -338,18 +333,16 @@ def execute_automation_flow(
                 store_output(current_node_id, result)
                 emit("node_completed", current_node_id, node_type="action")
 
-                # error_path edges are for failures only; see record_failure.
-                outgoing_edges = [
-                    edge
-                    for edge in adjacency_list.get(current_node_id, [])
-                    if edge.sourceHandle != ERROR_HANDLE
-                ]
-                if not outgoing_edges:
+                if not _has_handle(current_node_id, adjacency_list, None):
                     logger.info(
                         f"🏁 Path stopped at node '{current_node_id}'. No further outgoing edges found."
                     )
-                for edge in outgoing_edges:
-                    queue.append(edge.target)
+                # error_path edges are for failures only; see record_failure.
+                queue.extend(
+                    joins.settle(
+                        current_node_id, lambda e: e.sourceHandle != ERROR_HANDLE
+                    )
+                )
 
             except Exception as e:
                 run_logger.error(
@@ -401,13 +394,11 @@ def execute_automation_flow(
     logger.info(f"✅ Workflow '{schema.name}' execution completed.")
 
 
-def _error_path_targets(node_id: str, adjacency_list: Dict[str, Any]) -> list[str]:
-    """Targets of the node's error_path edges — its error handler(s), if any."""
-    return [
-        edge.target
-        for edge in adjacency_list.get(node_id, [])
-        if edge.sourceHandle == ERROR_HANDLE
-    ]
+def _has_handle(
+    node_id: str, adjacency_list: Dict[str, Any], handle: Optional[str]
+) -> bool:
+    """Whether the node has an outgoing edge on the given handle (None = success)."""
+    return any(edge.sourceHandle == handle for edge in adjacency_list.get(node_id, []))
 
 
 def _json_safe(value: Any) -> Any:
