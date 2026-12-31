@@ -560,7 +560,8 @@ async def test_ws_rejects_mismatched_user(test_user):
     with (
         pytest.raises(WebSocketDisconnect),
         ws_client.websocket_connect(
-            f"/api/workflow/ws/workflows/{other_id}?token={token}"
+            f"/api/workflow/ws/workflows/{other_id}",
+            headers={"Authorization": f"Bearer {token}"},
         ),
     ):
         pass

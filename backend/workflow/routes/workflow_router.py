@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse
 from jwt import PyJWTError
 
 from auth.dependencies import get_current_user
+from core.config_loader import settings
+from core.cookies import ACCESS_COOKIE
 from core.database import get_db, db_session
 from core.setup_logging import setup_logger
 from auth.utils import decode_access_token
@@ -43,6 +45,9 @@ from core.websocket_manager import manager
 logger = setup_logger("Workflow Router")
 
 workflow_router = APIRouter(prefix="/workflow", tags=["Workflow"])
+
+# Failures replayed when a client connects; older ones stay in the run history.
+_MAX_REPLAYED_FAILURES = 5
 
 
 @workflow_router.get("/catalog", response_model=WorkflowCatalog)
@@ -506,12 +511,30 @@ async def get_run_logs(run_id: UUID, user: User = Depends(get_current_user)):
         ) from e
 
 
+def _websocket_token(websocket: WebSocket) -> str | None:
+    """Access token from the browser's cookie, else from a bearer header.
+
+    Browsers attach cookies to a WebSocket opened by any site, and neither CORS nor
+    the CSRF middleware covers the handshake. So a cookie only counts when the
+    request comes from our own frontend.
+    """
+    cookie = websocket.cookies.get(ACCESS_COOKIE)
+    if cookie is not None:
+        origin = websocket.headers.get("origin")
+        if origin in (*settings.cors_origins, settings.frontend_url):
+            return cookie
+        logger.warning(f"WebSocket rejected: origin {origin!r} is not allowed")
+        return None
+
+    scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
+    return token if scheme.lower() == "bearer" else None
+
+
 @workflow_router.websocket("/ws/workflows/{user_id}")
 async def websocket_endpoint(websocket: WebSocket, user_id: str):
-    # Authenticate from a ?token= query param (WebSockets can't use the bearer
-    # Depends easily). The user_id is taken from the verified token, never the
-    # path: reject if the token is missing/invalid or doesn't match the path.
-    token = websocket.query_params.get("token")
+    # The user_id is taken from the verified token, never the path: reject if the
+    # token is missing/invalid or doesn't match the path.
+    token = _websocket_token(websocket)
     if not token:
         await websocket.close(code=1008)
         return
@@ -529,15 +552,16 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
     await manager.connect(user_id, websocket)
     uid = UUID(user_id)
     try:
-        # Initial run snapshot so a (re)connecting client isn't blank.
+        # Initial run snapshot so a (re)connecting client isn't blank. Sent to this
+        # socket only: the user's other tabs already have it.
         try:
             latest_runs = await DeploymentService.get_latest_runs_status(uid)
-            await manager.broadcast_to_user(
-                user_id,
+            await manager.send_personal_message(
                 {
                     "type": "workflow_update",
                     "data": [run.model_dump(mode="json") for run in latest_runs],
                 },
+                websocket,
             )
         except Exception as e:
             logger.error(f"Initial run snapshot failed for user {user_id}: {e}")
@@ -548,19 +572,20 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
         try:
             async with db_session() as db:
                 failed_runs = await WorkflowRunService.get_undelivered_failures(db, uid)
-                for record in failed_runs:
+                for record in failed_runs[-_MAX_REPLAYED_FAILURES:]:
                     for node_id, result in (record.node_results or {}).items():
                         if result.get("status") != "failed":
                             continue
-                        await manager.broadcast_to_user(
-                            user_id,
+                        await manager.send_personal_message(
                             {
                                 "type": "node_failed",
                                 "workflow_id": str(record.workflow_id),
-                                "run_id": str(record.id),
+                                # The history page looks runs up by Prefect id.
+                                "run_id": str(record.prefect_run_id or record.id),
                                 "node_id": node_id,
                                 "error": result.get("error"),
                             },
+                            websocket,
                         )
                 if failed_runs:
                     await WorkflowRunService.mark_notified(

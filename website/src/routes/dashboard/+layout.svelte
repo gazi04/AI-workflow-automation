@@ -29,6 +29,10 @@
 	// component that no longer exists.
 	let disposed = false;
 
+	const RETRY_MIN_MS = 5_000;
+	const RETRY_MAX_MS = 60_000;
+	let retryDelay = RETRY_MIN_MS;
+
 	type IntegrationStatus = {
 		provider: string;
 		is_connected: boolean;
@@ -103,12 +107,30 @@
 
 	let knownRunStates = new SvelteMap<string, string>();
 
-	async function initWorkflowWebSocket() {
-		// The disposed check also covers loadUser() resolving after unmount.
-		if (disposed || !userId) return;
+	function scheduleReconnect() {
+		if (disposed) return;
+		console.log(`Workflow WebSocket unavailable. Retrying in ${retryDelay / 1000}s...`);
+		retryTimer = setTimeout(initWorkflowWebSocket, retryDelay);
+		retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+	}
 
+	async function initWorkflowWebSocket() {
 		// Auth comes from the HttpOnly access_token cookie sent on the WS handshake.
+		// A handshake can't refresh an expired cookie, but this API call does.
+		await loadUser();
+
+		// The component may have been torn down while the request was running.
+		if (disposed) return;
+		if (!userId) {
+			scheduleReconnect();
+			return;
+		}
+
 		socket = new WebSocket(wsUrl(`/api/workflow/ws/workflows/${userId}`));
+
+		socket.onopen = () => {
+			retryDelay = RETRY_MIN_MS;
+		};
 
 		socket.onmessage = (event) => {
 			const message = JSON.parse(event.data);
@@ -179,11 +201,7 @@
 			}
 		};
 
-		socket.onclose = () => {
-			if (disposed) return;
-			console.log('Workflow WebSocket closed. Retrying in 5s...');
-			retryTimer = setTimeout(initWorkflowWebSocket, 5000);
-		};
+		socket.onclose = scheduleReconnect;
 
 		socket.onerror = (err) => {
 			console.error('Workflow WebSocket error:', err);
@@ -191,8 +209,7 @@
 	}
 
 	onMount(() => {
-		// Load the user first so userId is available before opening the WebSocket.
-		loadUser().then(() => initWorkflowWebSocket());
+		initWorkflowWebSocket();
 		checkAndRecoverConnections();
 
 		const connInterval = setInterval(checkAndRecoverConnections, 1000 * 60 * 45);

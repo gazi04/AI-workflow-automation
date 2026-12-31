@@ -55,13 +55,15 @@ class WorkflowRunService:
         db: AsyncSession, user_id: UUID
     ) -> List[WorkflowRunRecord]:
         """Runs that failed (fully or partially) and whose node_failed event has
-        not yet been broadcast to the user."""
+        not yet been broadcast to the user, oldest first."""
         result = await db.execute(
-            select(WorkflowRunRecord).where(
+            select(WorkflowRunRecord)
+            .where(
                 WorkflowRunRecord.user_id == user_id,
                 WorkflowRunRecord.status.in_(("failed", "partial")),
                 WorkflowRunRecord.failure_notified.is_(False),
             )
+            .order_by(WorkflowRunRecord.triggered_at)
         )
         return list(result.scalars().all())
 
