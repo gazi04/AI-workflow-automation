@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -371,6 +371,10 @@ async def test_callback_google_happy_path_new_user_creates_user_and_account(
             "auth.routes.auth_router.GmailService.watch_mailbox_for_updates",
             return_value={"historyId": "123"},
         ),
+        patch(
+            "auth.routes.auth_router.GmailService.handle_gmail_update",
+            new=AsyncMock(),
+        ) as sync,
     ):
         response = await client.get(
             f"/api/auth/callback/google?code=abc123&state={state}"
@@ -398,7 +402,39 @@ async def test_callback_google_happy_path_new_user_creates_user_and_account(
     assert account.provider_account_id == "google-sub-1"
     assert account.is_connected is True
     assert decrypt_token(account.access_token) == "access-tok"
-    assert account.last_synced_history_id == "123"
+    sync.assert_awaited_once_with("new.user@example.com", "123")
+
+
+async def test_callback_google_syncs_instead_of_skipping_unprocessed_mail(
+    client, db_session, test_user, test_connected_account
+):
+    """Logging in again must not jump the baseline past mail held for retry."""
+    state = await _start_google_connect(client)
+    baseline = test_connected_account.last_synced_history_id
+
+    with (
+        patch(
+            "auth.routes.auth_router._exchange_google_code",
+            return_value=_fake_google_credentials(),
+        ),
+        patch(
+            "auth.routes.auth_router._verify_google_id_token",
+            return_value=_google_claims(email=test_user.email),
+        ),
+        patch(
+            "auth.routes.auth_router.GmailService.watch_mailbox_for_updates",
+            return_value={"historyId": "123456"},
+        ),
+        patch(
+            "auth.routes.auth_router.GmailService.handle_gmail_update",
+            new=AsyncMock(),
+        ) as sync,
+    ):
+        await client.get(f"/api/auth/callback/google?code=abc123&state={state}")
+
+    sync.assert_awaited_once_with(test_user.email, "123456")
+    await db_session.refresh(test_connected_account)
+    assert test_connected_account.last_synced_history_id == baseline
 
 
 async def test_callback_google_happy_path_existing_user_updates_account(

@@ -1,9 +1,7 @@
 from datetime import datetime, timezone, timedelta
 from uuid import uuid4
 
-from sqlalchemy import select
 
-from auth.models.connected_account import ConnectedAccount
 from auth.services.account_service import AccountService
 from core.crypto import decrypt_token
 
@@ -114,26 +112,6 @@ async def test_refresh_tokens_preserves_refresh_token_when_not_provided(
     )
 
     assert updated.refresh_token == original_refresh
-
-
-# ---------------------------------------------------------------------------
-# update_history_id
-# ---------------------------------------------------------------------------
-
-
-async def test_update_history_id(db_session, test_user, test_connected_account):
-    new_id = "history_777"
-    updated = await AccountService.update_history_id(
-        db_session, test_connected_account, new_id
-    )
-
-    assert updated.last_synced_history_id == new_id
-
-    result = await db_session.execute(
-        select(ConnectedAccount).filter_by(id=test_connected_account.id)
-    )
-    fetched = result.scalar_one_or_none()
-    assert fetched.last_synced_history_id == new_id
 
 
 # ---------------------------------------------------------------------------

@@ -4,10 +4,11 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+from googleapiclient.errors import HttpError
 from sqlalchemy.exc import IntegrityError
 
 from core.processors import GmailHistoryProcessor
-from core.processors.gmail_history_processor import DeploymentTriggerError
+from core.processors.gmail_history_processor import SyncIncompleteError
 
 
 # ---------------------------------------------------------------------------
@@ -554,7 +555,7 @@ async def test_trigger_failure_does_not_create_record_and_flags_batch(
     await processor._process_single_message(message_id)
 
     mock_processed_service.create.assert_not_called()
-    assert processor._trigger_failed is True
+    assert processor._needs_retry is True
 
 
 @patch(_WORKFLOW_SVC)
@@ -562,18 +563,18 @@ async def test_trigger_failure_does_not_create_record_and_flags_batch(
 async def test_fetch_raises_when_a_trigger_failed(
     mock_db_session, mock_workflow_service, processor, mock_service
 ):
-    """fetch_and_process surfaces a DeploymentTriggerError so the drain loop
+    """fetch_and_process surfaces a SyncIncompleteError so the drain loop
     withholds the baseline advance and retries next pass."""
     _mock_db_session_ctx(mock_db_session)
     mock_workflow_service.get_by_user_id = AsyncMock(return_value=[])
     _set_history_pages(mock_service, [_page(["m1"])])
 
     async def fake_process(_mid, _active_workflows=None):
-        processor._trigger_failed = True
+        processor._needs_retry = True
 
     processor._process_single_message = fake_process
 
-    with pytest.raises(DeploymentTriggerError):
+    with pytest.raises(SyncIncompleteError):
         await processor.fetch_and_process("100")
 
 
@@ -622,12 +623,156 @@ async def test_create_integrity_error_is_swallowed(
     )
     mock_deployment_service.run = AsyncMock()
 
-    processor._trigger_failed = False
+    processor._needs_retry = False
     await processor._process_single_message(message_id)  # must not raise
 
     mock_deployment_service.run.assert_called_once()
     mock_db.rollback.assert_called_once()
-    assert processor._trigger_failed is False
+    assert processor._needs_retry is False
+
+
+# ---------------------------------------------------------------------------
+# #25 — a message that can't be processed right now must be tried again
+# ---------------------------------------------------------------------------
+
+
+def _set_messages(mock_service, by_id: dict):
+    """Serve messages.get per id; an exception value is raised by execute()."""
+
+    def get(userId, id):
+        request = MagicMock()
+        outcome = by_id[id]
+        if isinstance(outcome, Exception):
+            request.execute.side_effect = outcome
+        else:
+            request.execute.return_value = outcome
+        requests[id] = request
+        return request
+
+    requests: dict = {}
+    mock_service.users.return_value.messages.return_value.get.side_effect = get
+    return requests
+
+
+def _http_error(status: int) -> HttpError:
+    return HttpError(resp=MagicMock(status=status), content=b"{}")
+
+
+@pytest.fixture
+def services():
+    """Patch the processor's collaborators around one catch-all workflow."""
+    with (
+        patch(_DB_SESSION) as db_session,
+        patch(_WORKFLOW_SVC) as workflow_service,
+        patch(_PROCESSED_SVC) as processed,
+        patch(_DEPLOYMENT_SVC) as deployment,
+    ):
+        db = _mock_db_session_ctx(db_session)
+        db.rollback = AsyncMock()
+        workflow_service.get_by_user_id = AsyncMock(
+            return_value=[create_mock_workflow()]
+        )
+        processed.get_by_message_id_and_workflow_id = AsyncMock(return_value=None)
+        processed.create = AsyncMock()
+        deployment.run = AsyncMock()
+        yield MagicMock(
+            db=db,
+            workflows=workflow_service,
+            processed=processed,
+            deployment=deployment,
+        )
+
+
+@pytest.mark.parametrize(
+    "error", [_http_error(503), _http_error(429), _http_error(403), TimeoutError()]
+)
+async def test_failed_fetch_holds_the_baseline_but_not_other_messages(
+    error, processor, mock_service, services
+):
+    _set_history_pages(mock_service, [_page(["bad", "good1", "good2"])])
+    _set_messages(
+        mock_service,
+        {
+            "bad": error,
+            "good1": create_email_payload("good1"),
+            "good2": create_email_payload("good2"),
+        },
+    )
+
+    with pytest.raises(SyncIncompleteError):
+        await processor.fetch_and_process("100")
+
+    recorded = {c.args[1] for c in services.processed.create.call_args_list}
+    assert recorded == {"good1", "good2"}
+
+
+@pytest.mark.parametrize("outcome", [_http_error(404), {"id": "bad"}])
+async def test_deleted_or_unreadable_message_does_not_hold_the_baseline(
+    outcome, processor, mock_service, services
+):
+    _set_history_pages(mock_service, [_page(["bad", "good"])])
+    _set_messages(mock_service, {"bad": outcome, "good": create_email_payload("good")})
+
+    await processor.fetch_and_process("100")  # must not raise
+
+    services.deployment.run.assert_awaited_once()
+
+
+async def test_gmail_requests_use_client_retries_until_one_fails(
+    processor, mock_service
+):
+    requests = _set_messages(
+        mock_service, {"m1": _http_error(503), "m2": _http_error(503)}
+    )
+
+    await processor._process_single_message("m1", [])
+    await processor._process_single_message("m2", [])
+
+    assert requests["m1"].execute.call_args.kwargs["num_retries"] > 0
+    assert requests["m2"].execute.call_args.kwargs["num_retries"] == 0
+
+
+async def test_database_error_before_the_trigger_is_retried(
+    processor, mock_service, services
+):
+    _set_messages(mock_service, {"m1": create_email_payload("m1")})
+    services.processed.get_by_message_id_and_workflow_id.side_effect = RuntimeError(
+        "db down"
+    )
+
+    await processor._process_single_message("m1")
+
+    services.deployment.run.assert_not_called()
+    assert processor._needs_retry is True
+
+
+async def test_failure_to_record_a_started_run_is_not_retried(
+    processor, mock_service, services
+):
+    """Retrying would start the same workflow twice for one email."""
+    _set_messages(mock_service, {"m1": create_email_payload("m1")})
+    services.processed.create.side_effect = RuntimeError("db down")
+
+    await processor._process_single_message("m1")
+
+    services.deployment.run.assert_awaited_once()
+    services.db.rollback.assert_awaited_once()
+    assert processor._needs_retry is False
+
+
+async def test_invalid_workflow_does_not_stop_the_others(
+    processor, mock_service, services
+):
+    broken, healthy = create_mock_workflow(), create_mock_workflow()
+    broken.config = {"nodes": "nope"}
+    services.workflows.get_by_user_id.return_value = [broken, healthy]
+    _set_history_pages(mock_service, [_page(["m1"])])
+    _set_messages(mock_service, {"m1": create_email_payload("m1")})
+
+    await processor.fetch_and_process("100")
+
+    services.deployment.run.assert_awaited_once()
+    assert services.deployment.run.call_args.args[0] == healthy.id
 
 
 # ---------------------------------------------------------------------------

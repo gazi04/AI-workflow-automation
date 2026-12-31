@@ -17,6 +17,7 @@ from uuid import uuid4
 import pytest
 from googleapiclient.errors import HttpError
 
+from core.processors.gmail_history_processor import SyncIncompleteError
 from gmail.services.gmail_service import GmailService
 
 MODULE = "gmail.services.gmail_service"
@@ -29,6 +30,7 @@ def account():
         last_synced_started_at=None,
         sync_pending=False,
         latest_observed_history_id=None,
+        sync_failing_since=None,
     )
 
 
@@ -88,16 +90,18 @@ async def test_owner_no_pending_fetches_once_and_releases(patched):
 
 async def test_pending_set_midrun_triggers_second_drain(patched):
     # Simulate notification B landing during A's fetch: first fetch flips the
-    # pending flag, second fetch does nothing.
+    # pending flag and bumps the high-water mark, second fetch does nothing.
     async def side_effect(_baseline):
         if patched.fetch.call_count == 1:
             patched.account.sync_pending = True
+            patched.account.latest_observed_history_id = "160"
 
     patched.fetch.side_effect = side_effect
 
     await GmailService.handle_gmail_update("user@example.com", "150")
 
     assert patched.fetch.call_count == 2
+    assert patched.account.last_synced_history_id == "160"
     assert patched.account.sync_pending is False
     assert patched.account.last_synced_started_at is None
 
@@ -177,4 +181,66 @@ async def test_none_baseline_adopts_latest_and_skips_fetch(patched):
 
     patched.fetch.assert_not_called()
     assert patched.account.last_synced_history_id == "150"
+    assert patched.account.last_synced_started_at is None
+
+
+# ---------------------------------------------------------------------------
+# #25 — baseline held back while messages fail, but not forever
+# ---------------------------------------------------------------------------
+
+
+async def test_incomplete_sync_holds_baseline_and_records_when(patched):
+    patched.fetch.side_effect = SyncIncompleteError("m1")
+
+    await GmailService.handle_gmail_update("user@example.com", "150")
+
+    assert patched.account.last_synced_history_id == "100"
+    assert patched.account.sync_failing_since is not None
+    assert patched.account.last_synced_started_at is None  # lock released
+
+
+async def test_later_incomplete_sync_keeps_the_first_failure_time(patched):
+    first = datetime.now(timezone.utc) - timedelta(days=2)
+    patched.account.sync_failing_since = first
+    patched.fetch.side_effect = SyncIncompleteError("m1")
+
+    await GmailService.handle_gmail_update("user@example.com", "150")
+
+    assert patched.account.last_synced_history_id == "100"
+    assert patched.account.sync_failing_since == first
+
+
+async def test_baseline_advances_after_failing_for_too_long(patched):
+    patched.account.sync_failing_since = datetime.now(timezone.utc) - timedelta(days=4)
+    patched.fetch.side_effect = SyncIncompleteError("m1")
+
+    await GmailService.handle_gmail_update("user@example.com", "150")
+
+    assert patched.account.last_synced_history_id == "150"
+    assert patched.account.sync_failing_since is None
+
+
+async def test_history_error_does_not_count_as_failing_messages(patched):
+    patched.fetch.side_effect = HttpError(resp=MagicMock(status=503), content=b"")
+
+    await GmailService.handle_gmail_update("user@example.com", "150")
+
+    assert patched.account.last_synced_history_id == "100"
+    assert patched.account.sync_failing_since is None
+
+
+async def test_complete_sync_clears_the_failure_time(patched):
+    patched.account.sync_failing_since = datetime.now(timezone.utc)
+
+    await GmailService.handle_gmail_update("user@example.com", "150")
+
+    assert patched.account.sync_failing_since is None
+
+
+@pytest.mark.parametrize("history_id", ["100", "90"])
+async def test_nothing_new_skips_gmail_and_never_moves_backwards(patched, history_id):
+    await GmailService.handle_gmail_update("user@example.com", history_id)
+
+    patched.fetch.assert_not_called()
+    assert patched.account.last_synced_history_id == "100"
     assert patched.account.last_synced_started_at is None

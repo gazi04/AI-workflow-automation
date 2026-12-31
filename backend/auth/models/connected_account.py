@@ -53,6 +53,12 @@ class ConnectedAccount(Base):
         Text, nullable=True
     )
 
+    # When messages first started failing to sync. Set while the baseline is held
+    # back for them, cleared by the next complete sync.
+    sync_failing_since: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     access_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     refresh_token: Mapped[Optional[str]] = mapped_column(Text)
 

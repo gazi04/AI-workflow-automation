@@ -67,7 +67,9 @@ def _verify_pubsub_token(request: Request) -> None:
 
 @webhook_router.get("/listen-to-gmail")
 async def listen_gmail(
-    db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
 ):
     """Initiate the webhook to get gmail push notifications"""
     try:
@@ -91,8 +93,10 @@ async def listen_gmail(
     watch_response = await GmailService.watch_mailbox_for_updates(user_id=user.id)
 
     if watch_response and watch_response.get("historyId"):
-        await AccountService.update_history_id(
-            db, google_account, watch_response["historyId"]
+        # Sync up to this point rather than jumping to it, which would skip mail
+        # that hasn't been processed yet.
+        background_tasks.add_task(
+            GmailService.handle_gmail_update, user.email, watch_response["historyId"]
         )
 
 

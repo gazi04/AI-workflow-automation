@@ -2,104 +2,64 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import pytest
+
 from orchestration.flows.renew_watches_flow import renew_gmail_watches
 
-
-def make_account(user_id):
-    account = MagicMock()
-    account.user_id = user_id
-    return account
+FLOW = "orchestration.flows.renew_watches_flow"
+USER_A = (uuid4(), "a@example.com")
+USER_B = (uuid4(), "b@example.com")
 
 
-@asynccontextmanager
-async def fake_db_session(session):
-    yield session
-
-
-async def test_rewatches_every_connected_account_and_advances_history_id():
-    user_a, user_b = uuid4(), uuid4()
-
-    # Query session returns two connected google accounts.
-    query_session = AsyncMock()
-    mock_result = MagicMock()
-    mock_result.scalars.return_value.all.return_value = [
-        make_account(user_a),
-        make_account(user_b),
-    ]
-    query_session.execute = AsyncMock(return_value=mock_result)
-    update_session = AsyncMock()
-
-    with (
-        patch(
-            "orchestration.flows.renew_watches_flow.db_session",
-            side_effect=[
-                fake_db_session(query_session),
-                fake_db_session(update_session),
-                fake_db_session(update_session),
-            ],
-        ),
-        patch("orchestration.flows.renew_watches_flow.GmailService") as mock_gmail,
-        patch(
-            "orchestration.flows.renew_watches_flow.AccountService"
-        ) as mock_account_service,
-    ):
-        mock_gmail.watch_mailbox_for_updates = AsyncMock(
-            return_value={"historyId": "999"}
-        )
-        mock_account_service.get_account_by_user_and_provider = AsyncMock(
-            return_value=MagicMock()
-        )
-        mock_account_service.update_history_id = AsyncMock()
-
-        await renew_gmail_watches.fn()
-
-    # Re-watched once per account.
-    assert mock_gmail.watch_mailbox_for_updates.call_count == 2
-    mock_gmail.watch_mailbox_for_updates.assert_any_call(user_id=user_a)
-    mock_gmail.watch_mailbox_for_updates.assert_any_call(user_id=user_b)
-
-    # History id advanced once per account.
-    assert mock_account_service.update_history_id.call_count == 2
-    for call in mock_account_service.update_history_id.call_args_list:
-        assert call.args[2] == "999"
-
-
-async def test_one_failing_account_does_not_abort_the_rest():
-    user_a, user_b = uuid4(), uuid4()
-
+@pytest.fixture
+def gmail():
+    """Patch the flow around two users with a connected Google account."""
+    result = MagicMock()
+    result.all.return_value = [USER_A, USER_B]
     session = AsyncMock()
-    mock_result = MagicMock()
-    mock_result.scalars.return_value.all.return_value = [
-        make_account(user_a),
-        make_account(user_b),
-    ]
-    session.execute = AsyncMock(return_value=mock_result)
+    session.execute.return_value = result
+
+    @asynccontextmanager
+    async def fake_db_session():
+        yield session
 
     with (
-        patch(
-            "orchestration.flows.renew_watches_flow.db_session",
-            side_effect=lambda: fake_db_session(session),
-        ),
-        patch("orchestration.flows.renew_watches_flow.GmailService") as mock_gmail,
-        patch(
-            "orchestration.flows.renew_watches_flow.AccountService"
-        ) as mock_account_service,
+        patch(f"{FLOW}.db_session", fake_db_session),
+        patch(f"{FLOW}.GmailService") as service,
     ):
-        # First account raises, second succeeds.
-        mock_gmail.watch_mailbox_for_updates = AsyncMock(
-            side_effect=[
-                RuntimeError("boom"),
-                {"historyId": "777"},
-            ]
-        )
-        mock_account_service.get_account_by_user_and_provider = AsyncMock(
-            return_value=MagicMock()
-        )
-        mock_account_service.update_history_id = AsyncMock()
+        service.watch_mailbox_for_updates = AsyncMock(return_value={"historyId": "999"})
+        service.handle_gmail_update = AsyncMock()
+        yield service
 
-        await renew_gmail_watches.fn()
 
-    # Both accounts attempted; the second still advanced despite the first failing.
-    assert mock_gmail.watch_mailbox_for_updates.call_count == 2
-    assert mock_account_service.update_history_id.call_count == 1
-    assert mock_account_service.update_history_id.call_args.args[2] == "777"
+async def test_rewatches_and_syncs_every_connected_account(gmail):
+    await renew_gmail_watches.fn()
+
+    assert gmail.watch_mailbox_for_updates.await_count == 2
+    gmail.watch_mailbox_for_updates.assert_any_await(user_id=USER_A[0])
+    gmail.watch_mailbox_for_updates.assert_any_await(user_id=USER_B[0])
+
+    # A sync, not a jump: mail between the old and new history id is processed.
+    assert gmail.handle_gmail_update.await_count == 2
+    gmail.handle_gmail_update.assert_any_await(USER_A[1], "999")
+    gmail.handle_gmail_update.assert_any_await(USER_B[1], "999")
+
+
+async def test_one_failing_account_does_not_abort_the_rest(gmail):
+    gmail.watch_mailbox_for_updates.side_effect = [
+        RuntimeError("boom"),
+        {"historyId": "777"},
+    ]
+
+    await renew_gmail_watches.fn()
+
+    assert gmail.watch_mailbox_for_updates.await_count == 2
+    gmail.handle_gmail_update.assert_awaited_once_with(USER_B[1], "777")
+
+
+async def test_failed_watch_does_not_sync(gmail):
+    gmail.watch_mailbox_for_updates.return_value = None
+
+    await renew_gmail_watches.fn()
+
+    gmail.handle_gmail_update.assert_not_awaited()

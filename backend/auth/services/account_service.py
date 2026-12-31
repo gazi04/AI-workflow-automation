@@ -124,15 +124,6 @@ class AccountService:
         return account
 
     @staticmethod
-    async def update_history_id(
-        db: AsyncSession, account: ConnectedAccount, new_history_id: str
-    ) -> ConnectedAccount:
-        account.last_synced_history_id = new_history_id
-        await db.commit()
-        await db.refresh(account)
-        return account
-
-    @staticmethod
     async def set_sync_pending(
         db: AsyncSession, account: ConnectedAccount, value: bool
     ) -> ConnectedAccount:

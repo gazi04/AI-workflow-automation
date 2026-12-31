@@ -13,10 +13,16 @@ from auth.services.auth_service import AuthService
 from core.config_loader import settings
 from core.database import db_session
 from core.processors import GmailHistoryProcessor
+from core.processors.gmail_history_processor import SyncIncompleteError
 from core.setup_logging import setup_logger
 from user.services.user_service import UserService
 
 logger = setup_logger("Gmail Service")
+
+# How long failing messages may hold the baseline back. Must stay well below the
+# week or so of history Gmail keeps: past that the whole window is lost, not just
+# the messages that fail.
+_MAX_SYNC_FAILING = timedelta(days=3)
 
 
 class GmailService:
@@ -93,7 +99,7 @@ class GmailService:
         """Clear the in-progress timestamp after a failed fetch.
 
         Leaves ``sync_pending`` untouched so a deferred notification is retried
-        by the next notification (or the staleness takeover).
+        by the next sync (or the staleness takeover).
         """
         async with db_session() as db:
             acc = await AccountService.get_account_by_user_and_provider(
@@ -102,6 +108,33 @@ class GmailService:
             if acc:
                 acc.last_synced_started_at = None
                 await db.commit()
+
+    @staticmethod
+    async def _hold_baseline(user_id: UUID, email_address: str, target: str) -> None:
+        """Keep the baseline so failed messages are retried, and release the lock.
+
+        After ``_MAX_SYNC_FAILING`` it advances anyway: a message that can never be
+        processed must not hold the mailbox until its history expires.
+        """
+        async with db_session() as db:
+            account = await GmailService._acquire_account_locked(db, user_id)
+            if account is None:
+                return
+
+            now = datetime.now(timezone.utc)
+            if account.sync_failing_since is None:
+                account.sync_failing_since = now
+            elif now - account.sync_failing_since > _MAX_SYNC_FAILING:
+                logger.error(
+                    f"Sync for {email_address} has been failing since "
+                    f"{account.sync_failing_since}; skipping the failed messages "
+                    f"and advancing to {target}."
+                )
+                account.last_synced_history_id = target
+                account.sync_failing_since = None
+
+            account.last_synced_started_at = None
+            await db.commit()
 
     @staticmethod
     async def _reset_baseline(user_id: UUID, target: str) -> None:
@@ -117,12 +150,17 @@ class GmailService:
                 account.last_synced_history_id = target
                 account.last_synced_started_at = None
                 account.sync_pending = False
+                account.sync_failing_since = None
                 await db.commit()
 
     @staticmethod
     async def handle_gmail_update(email_address: str, new_history_id: str):
         """
         Runs in the background. Fetches changes since the last sync and triggers actions.
+
+        Called for each Pub/Sub notification, and with the historyId returned by
+        ``users.watch`` whenever the watch is re-armed. The latter picks up held-back
+        messages, and keeps the baseline of a quiet mailbox from expiring.
         """
         # --- Phase 1: claim ownership or defer -----------------------------
         async with db_session() as db:
@@ -197,9 +235,20 @@ class GmailService:
                 await GmailService._reset_baseline(user_id, target)
                 return
 
+            # Re-arming the watch often reports nothing new; don't call Gmail for it,
+            # and never move the baseline backwards.
+            has_changes = int(target) > int(baseline)
+            if not has_changes:
+                target = baseline
+
             try:
-                async with GmailHistoryProcessor(creds, user_id) as processor:
-                    await processor.fetch_and_process(baseline)
+                if has_changes:
+                    async with GmailHistoryProcessor(creds, user_id) as processor:
+                        await processor.fetch_and_process(baseline)
+            except SyncIncompleteError as e:
+                logger.warning(f"Sync incomplete for {email_address}: {e}")
+                await GmailService._hold_baseline(user_id, email_address, target)
+                return
             except HttpError as error:
                 if getattr(error.resp, "status", None) == 404:
                     # startHistoryId older than Gmail's ~1 week window — resync
@@ -228,6 +277,7 @@ class GmailService:
                     )
                     return
                 account.last_synced_history_id = target
+                account.sync_failing_since = None
 
                 if account.sync_pending:
                     # More notifications landed during the fetch — drain again.

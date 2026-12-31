@@ -1,6 +1,6 @@
 import base64
 import json
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 # ---------------------------------------------------------------------------
@@ -176,3 +176,32 @@ async def test_missing_audience_bypass_allowed_when_not_required(client):
         )
     assert response.status_code == 200
     assert response.json()["status"] == "success"
+
+
+# ---------------------------------------------------------------------------
+# GET /api/webhooks/listen-to-gmail — called on every dashboard load
+# ---------------------------------------------------------------------------
+
+
+async def test_listen_syncs_instead_of_skipping_unprocessed_mail(
+    client, db_session, auth_headers, test_user, test_connected_account
+):
+    """Opening the dashboard must not jump the baseline past mail held for retry."""
+    baseline = test_connected_account.last_synced_history_id
+    service = "gmail.routes.webhook_router.GmailService"
+
+    with (
+        patch(
+            f"{service}.watch_mailbox_for_updates",
+            new=AsyncMock(return_value={"historyId": "123456"}),
+        ),
+        patch(f"{service}.handle_gmail_update", new=AsyncMock()) as sync,
+    ):
+        response = await client.get(
+            "/api/webhooks/listen-to-gmail", headers=auth_headers
+        )
+
+    assert response.status_code == 200
+    sync.assert_awaited_once_with(test_user.email, "123456")
+    await db_session.refresh(test_connected_account)
+    assert test_connected_account.last_synced_history_id == baseline

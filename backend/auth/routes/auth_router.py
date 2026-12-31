@@ -4,7 +4,14 @@ from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import APIRouter, Request, HTTPException, Depends, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Request,
+    status,
+)
 from fastapi.responses import JSONResponse, RedirectResponse
 from google_auth_oauthlib.flow import Flow
 from google.oauth2 import id_token
@@ -193,6 +200,7 @@ async def _verify_google_id_token(credentials: Credentials) -> dict:
 async def callback_google(
     code: str,
     state: str,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ) -> RedirectResponse:
     fail = RedirectResponse(url=f"{settings.frontend_url}/login?error=auth_failed")
@@ -217,7 +225,7 @@ async def callback_google(
             if credentials.expiry
             else None
         )
-        saved_account = await AccountService.upsert_from_oauth(
+        await AccountService.upsert_from_oauth(
             db,
             user_id=user.id,
             provider="google",
@@ -238,8 +246,12 @@ async def callback_google(
         # After a successfull login with google enable gmail listener for push notifications
         watch_response = await GmailService.watch_mailbox_for_updates(user_id=user.id)
         if watch_response and watch_response.get("historyId"):
-            await AccountService.update_history_id(
-                db, saved_account, watch_response["historyId"]
+            # Sync up to this point rather than jumping to it, which would skip mail
+            # that hasn't been processed yet.
+            background_tasks.add_task(
+                GmailService.handle_gmail_update,
+                user.email,
+                watch_response["historyId"],
             )
 
         exchange_code = await AuthCodeService.create(
