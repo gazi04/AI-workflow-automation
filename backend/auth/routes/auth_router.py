@@ -279,10 +279,7 @@ async def connect_slack(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if (
-        settings.slack_oauth_client_id is None
-        or settings.slack_oauth_redirect_uri is None
-    ):
+    if not settings.slack_oauth_client_id or settings.slack_oauth_redirect_uri is None:
         raise HTTPException(
             status_code=503, detail="Slack integration is not configured."
         )

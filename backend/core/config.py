@@ -1,10 +1,13 @@
-from typing import Literal
+import json
+from typing import Annotated, Any, Literal
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env")
+    # .env may hold keys this class doesn't use, such as TEST_DATABASE_URL.
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     jwt_secret_key: str
     refresh_token_expire_days: int = 7
@@ -33,7 +36,11 @@ class Settings(BaseSettings):
 
     # Browser origins allowed by CORS. Defaults suit local dev; override per
     # environment (JSON array or comma-separated list in the env var).
-    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    # NoDecode: otherwise pydantic-settings insists on JSON before our validator runs.
+    cors_origins: Annotated[list[str], NoDecode] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
 
     # Register the daily system-maintenance deployments (Gmail-watch renewal,
     # expired-auth cleanup) on API startup. Disabled in tests so the TestClient
@@ -62,6 +69,15 @@ class Settings(BaseSettings):
     # rejected (503) rather than silently accepting unverified requests. Set
     # False only for local dev where the audience isn't configured.
     require_pubsub_oidc: bool = True
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, v: Any) -> Any:
+        if not isinstance(v, str):
+            return v
+        if v.lstrip().startswith("["):
+            return json.loads(v)
+        return [origin.strip() for origin in v.split(",") if origin.strip()]
 
     smart_draft_prompt: str = """
 Role: You are an expert customer service representative. Context: The user received the following email. Goal: Draft a concise, professional reply. Do not include placeholders like "[Insert Name]" unless absolutely necessary. Tone: Friendly but professional.

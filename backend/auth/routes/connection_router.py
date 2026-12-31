@@ -60,7 +60,7 @@ async def get_connection_status(
     for provider in SUPPORTED_PROVIDERS:
         # Hide a provider the deployment hasn't configured rather than render a
         # dead "Connect" button.
-        if provider == "slack" and settings.slack_oauth_client_id is None:
+        if provider == "slack" and not settings.slack_oauth_client_id:
             continue
 
         account = account_map.get(provider)

@@ -163,11 +163,12 @@ def slack_configured(monkeypatch):
     )
 
 
-@pytest.fixture
-def slack_unconfigured(monkeypatch):
-    monkeypatch.setattr(settings, "slack_oauth_client_id", None)
-    monkeypatch.setattr(settings, "slack_oauth_client_secret", None)
-    monkeypatch.setattr(settings, "slack_oauth_redirect_uri", None)
+# .env.example leaves these blank, which reaches the settings as "".
+@pytest.fixture(params=[None, ""])
+def slack_unconfigured(monkeypatch, request):
+    monkeypatch.setattr(settings, "slack_oauth_client_id", request.param)
+    monkeypatch.setattr(settings, "slack_oauth_client_secret", request.param)
+    monkeypatch.setattr(settings, "slack_oauth_redirect_uri", request.param)
 
 
 async def _start_slack_connect(client, auth_headers) -> str:
