@@ -24,7 +24,9 @@
 	import FlowCanvas from '$lib/components/editor/FlowCanvas.svelte';
 	import type { components } from '$lib/types/schema';
 
-	const history = new HistoryManager<{ nodes: Node[]; edges: Edge[] }>();
+	type Graph = { nodes: Node[]; edges: Edge[] };
+
+	const history = new HistoryManager<Graph>();
 
 	// Node components read this to light up on live run events (matches the
 	// workflow id the backend emits). 'new' never matches, so drafts stay dark.
@@ -41,7 +43,7 @@
 		// Dynamic, catalog-driven workflow JSON (nested execution_config or legacy flat shape); validated server-side.
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		config: any;
-		ui_metadata?: { nodes: Node[]; edges: Edge[] } | null;
+		ui_metadata?: Graph | null;
 		webhook_secret?: string | null;
 	};
 
@@ -180,6 +182,8 @@
 
 			if (workflow) {
 				syncFlowState(workflow.config, workflow.ui_metadata);
+				// Starting point for undo.
+				setTimeout(takeSnapshot, 100);
 			}
 		} catch (err) {
 			toast.error('Failed to load workflow.');
@@ -200,11 +204,19 @@
 		selectedNode = node;
 	}
 
+	/** Plain copy of the canvas. */
+	function snapshotGraph(): Graph {
+		// `unknown` because xyflow's types are too deep for Svelte's Snapshot type to expand.
+		return {
+			nodes: $state.snapshot<unknown>(nodes) as Node[],
+			edges: $state.snapshot<unknown>(edges) as Edge[]
+		};
+	}
+
 	function getUpdatedConfig(): WorkflowDef | null {
 		if (!workflow) return null;
 
-		const currentNodes = $state.snapshot(nodes);
-		const currentEdges = $state.snapshot(edges);
+		const { nodes: currentNodes, edges: currentEdges } = snapshotGraph();
 
 		const nodesDict: Record<string, components['schemas']['WorkflowNode']> = {};
 		const startNodeIds: string[] = [];
@@ -296,10 +308,7 @@
 	}
 
 	function takeSnapshot() {
-		history.push({
-			nodes: $state.snapshot(nodes),
-			edges: $state.snapshot(edges)
-		});
+		history.push(snapshotGraph());
 	}
 
 	function handleUndo() {
@@ -346,6 +355,7 @@
 		nodes = nodes.filter((n) => n.id !== nodeId);
 		edges = edges.filter((e) => e.source !== nodeId && e.target !== nodeId);
 		selectedNode = null;
+		takeSnapshot();
 	}
 
 	function handleAIUpdate(newConfig: WorkflowDef) {

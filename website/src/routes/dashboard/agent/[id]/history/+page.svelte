@@ -109,7 +109,7 @@
 		selectedRun = null;
 	}
 
-	function getStatusVariant(status: string) {
+	function getStatusVariant(status: string | null | undefined) {
 		switch (status?.toUpperCase()) {
 			case 'COMPLETED':
 				return 'default';

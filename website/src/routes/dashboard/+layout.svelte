@@ -16,6 +16,7 @@
 	import * as DropdownMenu from '$lib/components/ui/dropdown-menu';
 	import { workflowStore } from '$lib/store/workflowStore.svelte';
 	import { logout } from '$lib/utils';
+	import type { components } from '$lib/types/schema';
 
 	let { children } = $props();
 
@@ -97,13 +98,7 @@
 		}
 	}
 
-	type WorkflowRun = {
-		id: string;
-		name: string;
-		state_name: string;
-		deployment_name?: string;
-		deployment_id?: string;
-	};
+	type WorkflowRun = components['schemas']['WorkflowRun'];
 
 	let knownRunStates = new SvelteMap<string, string>();
 
@@ -155,7 +150,7 @@
 						});
 					}
 
-					knownRunStates.set(run.id, run.state_name);
+					knownRunStates.set(run.id, run.state_name ?? '');
 				}
 			} else if (message.type === 'node_started') {
 				workflowStore.setNodeStatus(message.workflow_id, message.node_id, 'running');
@@ -287,17 +282,15 @@
 
 			<div class="ml-auto">
 				<DropdownMenu.Root>
-					<DropdownMenu.Trigger asChild>
-						<button
-							class="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground transition-opacity hover:opacity-80"
-							title={userEmail ?? 'Profile'}
-						>
-							{#if userEmail}
-								{userInitials}
-							{:else}
-								<User class="h-4 w-4" />
-							{/if}
-						</button>
+					<DropdownMenu.Trigger
+						class="flex h-8 w-8 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground transition-opacity hover:opacity-80"
+						title={userEmail ?? 'Profile'}
+					>
+						{#if userEmail}
+							{userInitials}
+						{:else}
+							<User class="h-4 w-4" />
+						{/if}
 					</DropdownMenu.Trigger>
 
 					<DropdownMenu.Content align="end" class="w-56">

@@ -30,7 +30,7 @@ export async function logout() {
 	goto('/login');
 }
 
-export function formatDate(dateStr: string | null) {
+export function formatDate(dateStr: string | null | undefined) {
 	if (!dateStr) return 'N/A';
 	const date = new Date(dateStr);
 	return date.toLocaleString();

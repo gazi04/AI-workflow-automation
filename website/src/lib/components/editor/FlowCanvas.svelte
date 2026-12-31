@@ -78,11 +78,9 @@
 		setTimeout(takeSnapshot, 0);
 	}
 
-	function onEdgesChange(changes: { type: string }[]) {
-		const isSignificant = changes.some((c) => c.type === 'remove' || c.type === 'reset');
-		if (isSignificant) {
-			setTimeout(takeSnapshot, 0);
-		}
+	// Fires after xyflow removes the selected nodes or edges (Backspace).
+	function onDelete() {
+		setTimeout(takeSnapshot, 0);
 	}
 </script>
 
@@ -94,7 +92,7 @@
 		onconnect={onConnect}
 		onnodeclick={onNodeClick}
 		onnodedragstop={onNodeDragStop}
-		onedgeschange={onEdgesChange}
+		ondelete={onDelete}
 		ondragover={onDragOver}
 		ondrop={onDrop}
 		fitView
